@@ -1,0 +1,606 @@
+-- ServerScriptService > ModuleScripts > BabyManager.lua
+
+local BabyManager = {}
+
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local GameUtilities = require(ReplicatedStorage:WaitForChild("ModuleScripts"):WaitForChild("GameUtilities"))
+local UIManager = require(ReplicatedStorage:WaitForChild("ModuleScripts"):WaitForChild("UIManager"))
+local CollectionManager = require(ServerScriptService:WaitForChild("ModuleScripts"):WaitForChild("CollectionManager"))
+local ErrorHandler = require(ReplicatedStorage:WaitForChild("ModuleScripts"):WaitForChild("ErrorHandler"))
+local BabiesData = require(ReplicatedStorage:WaitForChild("ModuleScripts"):WaitForChild("BabiesData"))
+
+local PromptManager = nil
+
+function BabyManager.setPromptManager(promptManagerRef)
+	PromptManager = promptManagerRef
+end
+
+BabyManager.workspace = nil
+BabyManager.babiesFolder = nil
+BabyManager.StartingLine = nil
+BabyManager.FinishLine = nil
+BabyManager.MovingOn = nil
+BabyManager.FORWARD_DIRECTION = nil
+
+local movingBabies = {}
+local movingBabiesList = {}
+local pendingBabies = {}
+
+local lastSpawnTime = 0
+local MIN_SPAWN_GAP = 3.5
+
+local function zeroPhysics(model)
+	for _, part in ipairs(model:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			part.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+		end
+	end
+end
+
+local function cleanupMovingBaby(model)
+	if movingBabies[model] then
+		movingBabies[model]:Disconnect()
+		movingBabies[model] = nil
+	end
+
+	for i = #movingBabiesList, 1, -1 do
+		if movingBabiesList[i] == model then
+			table.remove(movingBabiesList, i)
+			break
+		end
+	end
+end
+
+local function ensurePrimaryPart(model)
+	if model.PrimaryPart then
+		return true
+	end
+
+	local part = model:FindFirstChildWhichIsA("BasePart", true)
+	if part then
+		model.PrimaryPart = part
+		return true
+	end
+
+	return false
+end
+
+local function getBabiesFolder()
+	if BabyManager.babiesFolder and BabyManager.babiesFolder.Parent then
+		return BabyManager.babiesFolder
+	end
+
+	local repFolder = ReplicatedStorage:FindFirstChild("Babies")
+	if repFolder then
+		return repFolder
+	end
+
+	return nil
+end
+
+function BabyManager.addPendingBaby(player)
+	pendingBabies[player.UserId] = (pendingBabies[player.UserId] or 0) + 1
+end
+
+function BabyManager.removePendingBaby(player)
+	local count = pendingBabies[player.UserId]
+	if count and count > 0 then
+		count -= 1
+		if count <= 0 then
+			pendingBabies[player.UserId] = nil
+		else
+			pendingBabies[player.UserId] = count
+		end
+	end
+end
+
+function BabyManager.clearPlayerPendingBabies(player)
+	pendingBabies[player.UserId] = nil
+end
+
+function BabyManager.canSpawnNow()
+	return (tick() - lastSpawnTime) >= MIN_SPAWN_GAP
+end
+
+function BabyManager.recordSpawn()
+	lastSpawnTime = tick()
+end
+
+function BabyManager.getSpawningStatus()
+	return {
+		lastSpawnTime = lastSpawnTime,
+		currentTime = tick(),
+		timeSinceLastSpawn = tick() - lastSpawnTime,
+		canSpawnNow = BabyManager.canSpawnNow(),
+		minSpawnGap = MIN_SPAWN_GAP,
+		movingBabiesCount = #movingBabiesList,
+	}
+end
+
+function BabyManager.debugPlayerBabyCount(player)
+	local babiesFolder = player:FindFirstChild("Babies")
+	local placedCount = 0
+
+	if babiesFolder then
+		for _, folder in ipairs(babiesFolder:GetChildren()) do
+			if folder:IsA("Folder") then
+				placedCount += 1
+			end
+		end
+	end
+
+	local pendingCount = pendingBabies[player.UserId] or 0
+
+	return {
+		placed = placedCount,
+		pending = pendingCount,
+		total = placedCount + pendingCount,
+		canBuy = GameUtilities.canPlayerBuyBaby(player, pendingBabies),
+	}
+end
+
+function BabyManager.forceClearPendingBabies(player)
+	local oldCount = pendingBabies[player.UserId] or 0
+	pendingBabies[player.UserId] = nil
+	if ErrorHandler and ErrorHandler.ShowError then
+		ErrorHandler.ShowError(player, "Cleared " .. oldCount .. " pending bananas - You can now purchase again!")
+	end
+	return oldCount
+end
+
+function BabyManager.processBabyAtLaser(babyModel, player, babyName)
+	local stand, standNumber = GameUtilities.findAvailableStand(player)
+	if not stand then
+		BabyManager.removePendingBaby(player)
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	local placeholder = stand:FindFirstChild("PlaceHolder")
+	local collect = stand:FindFirstChild("Collect")
+	if not placeholder or not collect then
+		BabyManager.removePendingBaby(player)
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	BabyManager.removePendingBaby(player)
+	GameUtilities.createBabyDataFolder(player, babyName, standNumber)
+
+	if not GameUtilities.setupBabyAnchoring(babyModel, false) then
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	local proxy = babyModel:FindFirstChild("Proxy")
+	if not proxy then
+		proxy = Instance.new("Part")
+		proxy.Name = "Proxy"
+		proxy.Size = Vector3.new(4, 4, 4)
+		proxy.Anchored = true
+		proxy.CanCollide = false
+		proxy.Transparency = 1
+		proxy.Parent = babyModel
+	end
+
+	UIManager.updateBabyUI(babyModel)
+	UIManager.restoreBabyFromStolen(babyModel, babyName)
+
+	local placeholderPos = placeholder.Position
+	local placeholderSize = placeholder.Size
+	local placeholderTop = placeholderPos.Y + (placeholderSize.Y / 2)
+
+	local cf, size = babyModel:GetBoundingBox()
+	local babyCenterY = cf.Position.Y
+	local babyBottomY = babyCenterY - (size.Y / 2)
+
+	local yOffset = placeholderTop - babyBottomY + 0.1
+	local targetY = babyCenterY + yOffset
+	local targetPosition = Vector3.new(placeholderPos.X, targetY, placeholderPos.Z)
+
+	local rotationCFrame = GameUtilities.calculateBabyStandRotation(placeholder, collect, standNumber)
+	local targetCFrame = rotationCFrame + targetPosition
+
+	babyModel:PivotTo(targetCFrame)
+	zeroPhysics(babyModel)
+
+	local ownerValue = Instance.new("ObjectValue")
+	ownerValue.Name = "Owner"
+	ownerValue.Value = player
+	ownerValue.Parent = babyModel
+
+	local standValue = Instance.new("IntValue")
+	standValue.Name = "StandNumber"
+	standValue.Value = standNumber
+	standValue.Parent = babyModel
+
+	local inBaseValue = babyModel:FindFirstChild("InBase")
+	if not inBaseValue then
+		inBaseValue = Instance.new("BoolValue")
+		inBaseValue.Name = "InBase"
+		inBaseValue.Parent = babyModel
+	end
+	inBaseValue.Value = true
+
+	CollectionManager.setupStandCollection(player, standNumber, babyName, babyModel)
+
+	if _G.DataManager and _G.DataManager.addBabyToPlayer then
+		_G.DataManager.addBabyToPlayer(player, babyName, standNumber)
+	end
+
+	if _G.BabySpawned then
+		_G.BabySpawned:Fire(player, babyModel, babyName, standNumber)
+	end
+end
+
+function BabyManager.moveBabyToPlayerLaser(babyModel, player, babyName)
+	cleanupMovingBaby(babyModel)
+
+	local ownedBase = player:FindFirstChild("OwnedBase")
+	if not ownedBase then
+		BabyManager.removePendingBaby(player)
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	local baseNumber = ownedBase.Value
+	local base = GameUtilities.basesFolder and GameUtilities.basesFolder:FindFirstChild("Base" .. baseNumber)
+	if not base then
+		BabyManager.removePendingBaby(player)
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	local touchingPart = base:FindFirstChild("TouchingPart")
+	if not touchingPart then
+		BabyManager.removePendingBaby(player)
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	if not ensurePrimaryPart(babyModel) then
+		BabyManager.removePendingBaby(player)
+		if babyModel and babyModel.Parent then
+			babyModel:Destroy()
+		end
+		return
+	end
+
+	local startCF = babyModel:GetPivot()
+	local startPos = startCF.Position
+	local targetPos = touchingPart.Position
+	targetPos = Vector3.new(targetPos.X, startPos.Y, targetPos.Z)
+
+	local rotationCFrame = GameUtilities.calculateBabyPurchaseRotation(startPos, targetPos)
+	local startCFrameWithRotation = rotationCFrame + startPos
+	babyModel:PivotTo(startCFrameWithRotation)
+
+	local distance = (targetPos - startPos).Magnitude
+	local duration = distance / GameUtilities.BABY_TO_BASE_SPEED
+
+	local info = TweenInfo.new(duration, Enum.EasingStyle.Linear)
+	local finalCFrame = rotationCFrame + targetPos
+	local tween = TweenService:Create(babyModel.PrimaryPart, info, { CFrame = finalCFrame })
+
+	tween:Play()
+	tween.Completed:Connect(function()
+		if babyModel and babyModel.Parent then
+			BabyManager.processBabyAtLaser(babyModel, player, babyName)
+		end
+	end)
+end
+
+function BabyManager.moveModel(model, endPosition, duration)
+	if not model or not endPosition or not duration or duration <= 0 then
+		return
+	end
+
+	if model.Parent ~= BabyManager.MovingOn then
+		return
+	end
+
+	if not GameUtilities.isValidMovingBaby(model, movingBabiesList) then
+		return
+	end
+
+	if not GameUtilities.isValidBabyModel(model) then
+		return
+	end
+
+	if not GameUtilities.setupBabyAnchoring(model, true) then
+		return
+	end
+
+	local startCF = model:GetPivot()
+	local startPos = startCF.Position
+	local delta = endPosition - startPos
+	if delta.Magnitude <= 0 then
+		if model and model.Parent then
+			model:Destroy()
+		end
+		return
+	end
+
+	local movementDirection = delta.Unit
+	local forwardRotation = CFrame.lookAt(Vector3.new(0, 0, 0), Vector3.new(movementDirection.X, 0, movementDirection.Z)) - Vector3.new(0, 0, 0)
+	local targetY = startPos.Y
+
+	local elapsed = 0
+	local conn
+
+	conn = RunService.Heartbeat:Connect(function(dt)
+		if not model or not model.Parent or model.Parent ~= BabyManager.MovingOn then
+			cleanupMovingBaby(model)
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		if not GameUtilities.isValidMovingBaby(model, movingBabiesList) or not GameUtilities.isValidBabyModel(model) then
+			cleanupMovingBaby(model)
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		elapsed += dt
+		local alpha = math.clamp(elapsed / duration, 0, 1)
+
+		local ok = pcall(function()
+			local currentX = startPos.X + (endPosition.X - startPos.X) * alpha
+			local currentZ = startPos.Z + (endPosition.Z - startPos.Z) * alpha
+			local pos = Vector3.new(currentX, targetY, currentZ)
+			model:PivotTo(forwardRotation + pos)
+			zeroPhysics(model)
+		end)
+
+		if not ok then
+			cleanupMovingBaby(model)
+			if model and model.Parent then
+				model:Destroy()
+			end
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		if alpha >= 1 then
+			cleanupMovingBaby(model)
+			if model and model.Parent then
+				model:Destroy()
+			end
+			if conn then
+				conn:Disconnect()
+			end
+		end
+	end)
+
+	movingBabies[model] = conn
+end
+
+function BabyManager.spawnGuaranteedBaby(babyName, rarityType)
+	while not BabyManager.canSpawnNow() do
+		task.wait(0.1)
+	end
+
+	local folder = getBabiesFolder()
+	if not folder then
+		warn("BabyManager: no babies folder found")
+		return nil
+	end
+
+	local template = folder:FindFirstChild(babyName)
+	if not template then
+		warn("Guaranteed baby template not found: " .. tostring(babyName))
+		return nil
+	end
+
+	local clone = template:Clone()
+	clone.Parent = BabyManager.MovingOn
+
+	if not GameUtilities.setupBabyAnchoring(clone, true) then
+		clone:Destroy()
+		return nil
+	end
+
+	if not GameUtilities.isValidBabyModel(clone) then
+		clone:Destroy()
+		return nil
+	end
+
+	local guaranteedTag = Instance.new("BoolValue")
+	guaranteedTag.Name = "GuaranteedDrop"
+	guaranteedTag.Value = true
+	guaranteedTag.Parent = clone
+
+	local rarityTag = Instance.new("StringValue")
+	rarityTag.Name = "GuaranteedRarity"
+	rarityTag.Value = tostring(rarityType or "")
+	rarityTag.Parent = clone
+
+	table.insert(movingBabiesList, clone)
+	UIManager.updateBabyUI(clone)
+
+	if BabiesData.applyGuaranteedRarityEffects then
+		local textPart = clone:FindFirstChild("Text")
+		if textPart then
+			local billboardGui = textPart:FindFirstChild("BillboardGui")
+			if billboardGui then
+				local nameLabel = billboardGui:FindFirstChild("Name")
+				local rarityLabel = billboardGui:FindFirstChild("Rarity")
+
+				if nameLabel then
+					BabiesData.applyGuaranteedRarityEffects(nameLabel, rarityType)
+				end
+				if rarityLabel then
+					BabiesData.applyGuaranteedRarityEffects(rarityLabel, rarityType)
+				end
+			end
+		end
+	end
+
+	local proxy = Instance.new("Part")
+	proxy.Name = "Proxy"
+	proxy.Size = Vector3.new(4, 4, 4)
+	proxy.Anchored = true
+	proxy.CanCollide = false
+	proxy.Transparency = 1
+	proxy.Parent = clone
+
+	if clone.PrimaryPart then
+		proxy.CFrame = clone.PrimaryPart.CFrame
+	end
+
+	local currentPos = clone:GetPivot().Position
+	local startPosition = Vector3.new(BabyManager.StartingLine.Position.X, currentPos.Y, BabyManager.StartingLine.Position.Z)
+	local endPosition = Vector3.new(BabyManager.FinishLine.Position.X, currentPos.Y, BabyManager.FinishLine.Position.Z)
+
+	local movementDirection = (endPosition - startPosition).Unit
+	local forwardRotation = CFrame.lookAt(Vector3.new(0, 0, 0), Vector3.new(movementDirection.X, 0, movementDirection.Z)) - Vector3.new(0, 0, 0)
+	local spawnCF = forwardRotation + startPosition
+
+	clone:PivotTo(spawnCF)
+	zeroPhysics(clone)
+
+	if PromptManager then
+		PromptManager.setupMovingBabyPrompt(clone)
+	end
+
+	BabyManager.recordSpawn()
+	BabyManager.moveModel(clone, endPosition, GameUtilities.MOVE_DURATION)
+
+	return clone
+end
+
+function BabyManager.spawnNormalBaby()
+	if not BabyManager.canSpawnNow() then
+		return nil
+	end
+
+	local template = GameUtilities.getWeightedBaby()
+	if not template then
+		return nil
+	end
+
+	local clone = template:Clone()
+	clone.Parent = BabyManager.MovingOn
+
+	if not GameUtilities.setupBabyAnchoring(clone, true) then
+		clone:Destroy()
+		return nil
+	end
+
+	if not GameUtilities.isValidBabyModel(clone) then
+		clone:Destroy()
+		return nil
+	end
+
+	table.insert(movingBabiesList, clone)
+	UIManager.updateBabyUI(clone)
+
+	local proxy = Instance.new("Part")
+	proxy.Name = "Proxy"
+	proxy.Size = Vector3.new(4, 4, 4)
+	proxy.Anchored = true
+	proxy.CanCollide = false
+	proxy.Transparency = 1
+	proxy.Parent = clone
+
+	if clone.PrimaryPart then
+		proxy.CFrame = clone.PrimaryPart.CFrame
+	end
+
+	local currentPos = clone:GetPivot().Position
+	local startPosition = Vector3.new(BabyManager.StartingLine.Position.X, currentPos.Y, BabyManager.StartingLine.Position.Z)
+	local endPosition = Vector3.new(BabyManager.FinishLine.Position.X, currentPos.Y, BabyManager.FinishLine.Position.Z)
+
+	local movementDirection = (endPosition - startPosition).Unit
+	local forwardRotation = CFrame.lookAt(Vector3.new(0, 0, 0), Vector3.new(movementDirection.X, 0, movementDirection.Z)) - Vector3.new(0, 0, 0)
+	local spawnCF = forwardRotation + startPosition
+
+	clone:PivotTo(spawnCF)
+	zeroPhysics(clone)
+
+	if PromptManager then
+		PromptManager.setupMovingBabyPrompt(clone)
+	end
+
+	BabyManager.recordSpawn()
+	BabyManager.moveModel(clone, endPosition, GameUtilities.MOVE_DURATION)
+
+	return clone
+end
+
+function BabyManager.startBabySpawning(playerBases)
+	task.spawn(function()
+		task.wait(2)
+
+		while true do
+			local activePlayers = GameUtilities.getActivePlayers(playerBases)
+			if activePlayers > 0 then
+				BabyManager.spawnNormalBaby()
+			end
+			task.wait(GameUtilities.BABY_SPAWN_INTERVAL)
+		end
+	end)
+end
+
+function BabyManager.forceGuaranteedDrop(rarityType)
+	if not rarityType then
+		return nil
+	end
+
+	local babies = BabiesData.getBabiesByRarity(rarityType)
+	if babies and #babies > 0 then
+		local selectedBaby = babies[math.random(1, #babies)]
+		return BabyManager.spawnGuaranteedBaby(selectedBaby, rarityType)
+	end
+
+	return nil
+end
+
+function BabyManager.adminSpawnBaby(babyName)
+	if not babyName or babyName == "" then
+		return nil
+	end
+
+	local folder = getBabiesFolder()
+	if not folder then
+		warn("BabyManager: babies folder not found")
+		return nil
+	end
+
+	if not folder:FindFirstChild(babyName) then
+		warn("Admin spawn failed, banana not found: " .. tostring(babyName))
+		return nil
+	end
+
+	return BabyManager.spawnGuaranteedBaby(babyName, "Admin")
+end
+
+BabyManager.movingBabies = movingBabies
+BabyManager.movingBabiesList = movingBabiesList
+BabyManager.pendingBabies = pendingBabies
+
+return BabyManager
